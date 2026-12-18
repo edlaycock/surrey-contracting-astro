@@ -185,12 +185,27 @@ if (form) {
       body.append('page', location.pathname + location.search);
       // Campaign label for YourTradeQuotes (the server relays it as sourceCampaign).
       if (form.dataset.leadSource) body.append('leadSource', form.dataset.leadSource);
-      const res = await fetch('/api/contact', { method: 'POST', body });
+      // Success only on a 2xx whose JSON body says ok: true. Network errors, the 15 second timeout, non-JSON
+      // replies and server errors all land in the catch below, with the visitor's typed values kept.
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 15000);
+      let res;
+      try {
+        res = await fetch('/api/contact', { method: 'POST', body, signal: ctl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok) throw new Error(data.error || 'Send failed');
+      if (!res.ok || !data || data.ok !== true) {
+        // A 400 carries a message about the visitor's own input ("Please provide a valid email address.").
+        const e = new Error('Send failed');
+        if (res.status === 400 && data && typeof data.error === 'string') e.userMessage = data.error;
+        throw e;
+      }
       if (success) {
         success.hidden = false;
         success.style.color = '';
+        success.removeAttribute('role');
         success.textContent = "Thanks — we've got it. A contracts manager will be in touch within one working day.";
       }
       // On a landing page, navigate once GTM has processed generate_lead
@@ -224,9 +239,21 @@ if (form) {
       if (success) {
         success.hidden = false;
         success.style.color = '#ff6b6b';
-        success.textContent = (err && err.message && err.message !== 'Send failed')
-          ? err.message
-          : 'Something went wrong — please call us on 01483 323568.';
+        success.setAttribute('role', 'alert');
+        if (err && err.userMessage) {
+          success.textContent = err.userMessage;
+        } else {
+          // Never the raw error text ("Failed to fetch"): always the phone number and email address.
+          success.textContent = "Sorry, we couldn't send your enquiry. Please call us on ";
+          const tel = document.createElement('a');
+          tel.href = 'tel:01483323568';
+          tel.textContent = '01483 323568';
+          const mail = document.createElement('a');
+          mail.href = 'mailto:info@surreycontracting.co.uk';
+          mail.textContent = 'info@surreycontracting.co.uk';
+          for (const a of [tel, mail]) { a.style.color = 'inherit'; a.style.textDecoration = 'underline'; }
+          success.append(tel, ' or email ', mail, '.');
+        }
       }
     }
   });

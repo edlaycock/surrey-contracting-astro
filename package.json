@@ -10,6 +10,7 @@
     "build": "astro build",
     "postbuild": "node scripts/check-homepage.mjs && node scripts/check-locations.mjs && node scripts/check-guides.mjs && node scripts/check-lp.mjs && node scripts/check-no-keys.mjs",
     "test:ytq-relay": "node scripts/check-ytq-relay.mjs",
+    "test:enquiries": "node scripts/check-enquiry-reliability.mjs",
     "preview": "astro preview",
     "astro": "astro"
   },

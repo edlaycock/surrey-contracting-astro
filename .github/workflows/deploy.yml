@@ -59,6 +59,7 @@ jobs:
 
       # Ship source to the VPS; the Docker image is built there.
       # --exclude=.env protects the server-only secrets file from --delete.
+      # The enquiry store is a Docker named volume (docker-compose.yml), outside DEPLOY_PATH, so --delete never reaches it.
       # This step also delivers scripts/ytq-connect.sh, which the next step runs.
       - name: Rsync source to VPS
         id: rsync

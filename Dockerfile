@@ -24,6 +24,9 @@ ENV PORT=4321
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/package.json ./package.json
+# Enquiry store mount point (docker-compose.yml volume "surrey-contracting-enquiries"). Created here, owned by
+# "node", so a new named volume is initialised with that ownership and the app can write to it.
+RUN mkdir -p /data && chown node:node /data
 # Run as the image's unprivileged "node" user rather than root.
 USER node
 EXPOSE 4321

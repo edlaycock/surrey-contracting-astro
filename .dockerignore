@@ -10,3 +10,4 @@ studio
 deploy
 *.md
 .DS_Store
+.data

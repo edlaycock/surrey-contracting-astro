@@ -1,22 +1,91 @@
 import type { APIRoute } from 'astro';
 import { buildYtqPayload, forwardToYtq } from '../../lib/ytqRelay.ts';
+import { insertEnquiry, updateEnquiry } from '../../lib/enquiryStore.ts';
+import { env, safeEqual } from '../../lib/monitor.ts';
 
 // Runs on the server (not prerendered) so the SMTP2GO API key stays secret.
 // Sends via the SMTP2GO HTTP API: https://developers.smtp2go.com/
+//
+// Enquiry reliability (Cumulus reference design, Dec 2026):
+//  1. Every valid enquiry is appended to the enquiry store (src/lib/enquiryStore.ts, Docker volume) BEFORE any email.
+//  2. The visitor gets {ok:true} only when the enquiry was stored AND SMTP2GO accepted the email (HTTP 2xx,
+//     data.succeeded >= 1, data.failed === 0). Anything else is a 5xx with the phone number and email address.
+//     A store failure still tries the email (so the office still hears about it), but the visitor is told to call.
+//  3. The YourTradeQuotes relay still runs for every real enquiry and is still not awaited: it never delays or
+//     decides the visitor's answer. Its outcome is recorded in the store when it finishes.
+//  4. "x-enquiry-test: <MONITOR_TOKEN>" switches to test mode: stored with is_test, emailed only to MONITOR_EMAIL with a
+//     "[TEST] " subject and no BCC, never relayed to YourTradeQuotes. A wrong token is refused (403), so a misconfigured
+//     monitor can never send a test to the client.
+//  5. Optional ALERT_WEBHOOK_URL: JSON POST (no enquiry content) when an enquiry could not be stored or emailed.
 export const prerender = false;
+
+const PHONE = '01483 323568';
+const PUBLIC_EMAIL = 'info@surreycontracting.co.uk';
+export const SEND_FAILED = `Sorry, we couldn't send your enquiry. Please call us on ${PHONE} or email ${PUBLIC_EMAIL}.`;
+export const TEST_PREFIX = '[TEST] ';
+const AGENCY_BCC = 'elaycock@cumulusdigital.co.uk';
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
   });
-
-const env = (key: string) =>
-  process.env[key] ?? ((import.meta.env ?? {}) as Record<string, string | undefined>)[key];
 
 const SMTP2GO_DEFAULT_ENDPOINT = 'https://api.smtp2go.com/v3/email/send';
 
+interface SendResult { ok: boolean; providerId?: string; error?: string }
+
+// Strict SMTP2GO acceptance: HTTP 2xx, succeeded >= 1, failed === 0, no error in the body.
+async function sendViaSmtp2go(apiKey: string, message: Record<string, unknown>): Promise<SendResult> {
+  let res: Response;
+  try {
+    res = await fetch(env('SMTP2GO_ENDPOINT') || SMTP2GO_DEFAULT_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Smtp2go-Api-Key': apiKey },
+      body: JSON.stringify(message),
+      signal: AbortSignal.timeout(12000),
+    });
+  } catch (err) {
+    return { ok: false, error: `SMTP2GO unreachable: ${(err as Error)?.name || 'Error'}` };
+  }
+  const data = await res.json().catch(() => ({}));
+  const d = (data && data.data) || {};
+  const succeeded = Number(d.succeeded ?? 0);
+  const failed = Number(d.failed ?? 0);
+  if (!res.ok || !(succeeded >= 1) || failed !== 0 || d.error || d.error_code) {
+    return {
+      ok: false,
+      error: `SMTP2GO HTTP ${res.status}, succeeded ${succeeded}, failed ${failed}${d.error_code ? `, ${d.error_code}` : ''}`,
+    };
+  }
+  return { ok: true, providerId: typeof d.email_id === 'string' ? d.email_id : undefined };
+}
+
+async function alert(event: string, detail: Record<string, unknown>): Promise<void> {
+  const url = env('ALERT_WEBHOOK_URL');
+  if (!url) return;
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ site: 'surreycontracting.co.uk', event, ...detail, at: new Date().toISOString() }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    console.error('[contact] alert webhook failed');
+  }
+}
+
 export const POST: APIRoute = async ({ request }) => {
+  // Test mode is decided first, from the header alone, so a bad token sends nothing anywhere.
+  const testHeader = request.headers.get('x-enquiry-test');
+  let isTest = false;
+  if (testHeader !== null) {
+    if (!safeEqual(testHeader, env('MONITOR_TOKEN'))) return json({ ok: false, success: false, error: 'Bad test token' }, 403);
+    if (!env('MONITOR_EMAIL')) return json({ ok: false, success: false, error: 'MONITOR_EMAIL is not set' }, 503);
+    isTest = true;
+  }
+
   let form: FormData;
   try {
     form = await request.formData();
@@ -40,33 +109,35 @@ export const POST: APIRoute = async ({ request }) => {
   }
 
   const company = get('company');
-  const services = form.getAll('svc').map((s) => s.toString()).join(', ');
+  const svc = form.getAll('svc').map((s) => s.toString());
+  const services = svc.join(', ');
   const postcode = get('postcode');
   const message = get('message');
   const source = get('source');
+  const leadSource = get('leadSource');
   const page = get('page') || request.headers.get('referer') || '';
 
-  // Owner decision (Ed, 15 Oct 2026): every valid enquiry goes to
-  // YourTradeQuotes whatever happens to the email below, so a lead is never
-  // lost to an email failure. Not awaited: the visitor's response is never
-  // delayed or changed by YTQ. Inert until YTQ_SECRET_KEY is set on the server.
-  const ytqPayload = buildYtqPayload({
-    name, email, phone, company, postcode, message, page,
-    svc: form.getAll('svc').map((s) => s.toString()),
-    source,
-    leadSource: get('leadSource'),
+  // 1. Store before anything is sent.
+  const id = globalThis.crypto.randomUUID();
+  const stored = await insertEnquiry({
+    id, created_at: new Date().toISOString(), is_test: isTest,
+    name, email, phone, company, postcode, services, source, message, page, lead_source: leadSource,
   });
-  void forwardToYtq(ytqPayload, {
-    key: env('YTQ_SECRET_KEY'),
-    endpoint: env('YTQ_ENDPOINT'),
-  }).catch(() => console.error('[contact] YTQ relay threw'));
 
-  const apiKey = env('SMTP2GO_API_KEY');
-  const to = env('CONTACT_TO') || 'info@surreycontracting.co.uk';
-  const from = env('CONTACT_FROM') || 'Surrey Contracting Website <website@surreycontracting.co.uk>';
-  if (!apiKey) {
-    return json({ ok: false, error: 'Email is not configured yet.' }, 503);
+  // 2. YourTradeQuotes (owner decision, Ed, 15 Oct 2026): every valid real enquiry goes to YTQ whatever happens
+  // to the email. Not awaited: never delays or changes the visitor's answer. Outcome recorded when it finishes.
+  // Inert until YTQ_SECRET_KEY is set on the server. Test enquiries never go to YTQ (the client's account).
+  if (!isTest) {
+    const ytqPayload = buildYtqPayload({ name, email, phone, company, postcode, message, page, svc, source, leadSource });
+    void forwardToYtq(ytqPayload, { key: env('YTQ_SECRET_KEY'), endpoint: env('YTQ_ENDPOINT') })
+      .then((r) => (stored ? updateEnquiry(id, { ytq_status: r.skipped ? 'skipped' : r.delivered ? 'delivered' : 'failed' }) : undefined))
+      .catch(() => console.error('[contact] YTQ relay threw'));
   }
+
+  // 3. Email
+  const apiKey = env('SMTP2GO_API_KEY');
+  const to = isTest ? (env('MONITOR_EMAIL') as string) : env('CONTACT_TO') || 'info@surreycontracting.co.uk';
+  const from = env('CONTACT_FROM') || 'Surrey Contracting Website <website@surreycontracting.co.uk>';
 
   const lines = [
     'New enquiry from the website',
@@ -83,35 +154,33 @@ export const POST: APIRoute = async ({ request }) => {
     message || '—',
     '',
     `Page:      ${page || '—'}`,
+    `Enquiry:   ${id}${stored ? '' : ' (NOT stored on the website)'}`,
   ];
 
-  try {
-    const res = await fetch(env('SMTP2GO_ENDPOINT') || SMTP2GO_DEFAULT_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Smtp2go-Api-Key': apiKey,
-      },
-      body: JSON.stringify({
+  const result: SendResult = apiKey
+    ? await sendViaSmtp2go(apiKey, {
         sender: from,
         to: [to],
-        bcc: ['elaycock@cumulusdigital.co.uk'],
-        subject: `Website enquiry — ${name}`,
+        ...(isTest ? {} : { bcc: [AGENCY_BCC], custom_headers: [{ header: 'Reply-To', value: email }] }),
+        subject: `${isTest ? TEST_PREFIX : ''}Website enquiry — ${name}`,
         text_body: lines.join('\n'),
-        custom_headers: [{ header: 'Reply-To', value: email }],
-      }),
-      signal: AbortSignal.timeout(12000),
-    });
-    const data = await res.json().catch(() => ({}));
-    const succeeded = data?.data?.succeeded ?? 0;
-    if (!res.ok || succeeded < 1) {
-      console.error('[contact] smtp2go error', res.status, JSON.stringify(data));
-      return json({ ok: false, error: 'Could not send your enquiry. Please call us.' }, 502);
-    }
-  } catch (err) {
-    console.error('[contact] send failed', err);
-    return json({ ok: false, error: 'Could not send your enquiry. Please call us.' }, 502);
+      })
+    : { ok: false, error: 'SMTP2GO_API_KEY is not set' };
+
+  if (stored) {
+    await updateEnquiry(id, result.ok
+      ? { email_status: 'sent', provider_id: result.providerId ?? null, last_error: null }
+      : { email_status: 'failed', provider_id: null, last_error: result.error ?? 'unknown' });
   }
 
-  return json({ ok: true });
+  if (!result.ok) {
+    console.error(`[contact] enquiry ${id} email failed: ${result.error}`);
+    void alert('email_failed', { id, stored, test: isTest, error: result.error });
+    return json({ ok: false, success: false, id, stored, error: SEND_FAILED }, apiKey ? 502 : 503);
+  }
+  if (!stored) {
+    void alert('store_failed', { id, test: isTest });
+    return json({ ok: false, success: false, id, stored, error: SEND_FAILED }, 500);
+  }
+  return json({ ok: true, success: true, id });
 };

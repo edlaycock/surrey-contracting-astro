@@ -143,6 +143,24 @@ or fails (Ed, 15 Oct 2026: a lead is never lost to an email failure), and it
 never changes or delays the visitor's response. Logs carry the outcome and
 status only. Tests: `npm run test:ytq-relay` (local stubs only).
 
+## Enquiry store and weekly monitor
+
+Every valid enquiry is appended to `/data/enquiries.jsonl` inside the container **before** the email is sent
+(`src/lib/enquiryStore.ts`), then a status line records the SMTP2GO result (and later the YourTradeQuotes result).
+The visitor sees "sent" only when the enquiry was stored **and** SMTP2GO accepted it (`succeeded >= 1`, `failed === 0`);
+otherwise they are asked to call 01483 323568 or email info@surreycontracting.co.uk.
+
+- `/data` is the Docker named volume `surrey-contracting-enquiries` (docker-compose.yml). It is outside the deploy
+  folder, so the rsync `--delete` cannot touch it, and `docker compose up -d --build` keeps it. Never run
+  `docker compose down -v`. Include `/var/lib/docker/volumes/surrey-contracting-enquiries` in VPS backups.
+- Read it: `docker compose exec surrey-contracting tail -n 20 /data/enquiries.jsonl`
+  (or `docker run --rm -v surrey-contracting-enquiries:/data busybox cat /data/enquiries.jsonl`).
+- Server `.env` needs `MONITOR_TOKEN` (random, 32+ bytes, also held by the monitor), `MONITOR_EMAIL` (test
+  enquiries go there, never to the client, never BCC, never to YourTradeQuotes) and optionally `ALERT_WEBHOOK_URL`.
+- Test mode: `POST /api/contact` with header `x-enquiry-test: <MONITOR_TOKEN>`. A wrong token gets 403 and sends nothing.
+- Health: `GET /api/enquiries/health?id=<test id>` with `Authorization: Bearer <MONITOR_TOKEN>`. No enquiry content.
+- Tests: `npm run test:enquiries` and `npm run test:ytq-relay`.
+
 ## Connecting YourTradeQuotes
 
 The secret key is never typed, pasted, printed or stored as a GitHub secret.

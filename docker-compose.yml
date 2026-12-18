@@ -1,6 +1,9 @@
 # Surrey Contracting — isolated app container.
 # Binds ONLY to 127.0.0.1:4321 (nginx proxies the public domain to it).
 # Does not join any shared network, does not touch 80/443, no shared volumes.
+# One private named volume holds the enquiry store (src/lib/enquiryStore.ts). It lives in Docker's own storage,
+# not in the deploy folder, so the workflow's rsync --delete cannot remove it and `up -d --build` keeps it.
+# Never run `docker compose down -v` here: -v deletes it.
 services:
   surrey-contracting:
     build:
@@ -19,3 +22,11 @@ services:
       HOST: "0.0.0.0"
       PORT: "4321"
       NODE_ENV: "production"
+      ENQUIRY_DATA_DIR: "/data"
+    volumes:
+      - enquiries:/data
+
+volumes:
+  enquiries:
+    # Fixed name, so it never depends on the compose project (folder) name.
+    name: surrey-contracting-enquiries

@@ -22,3 +22,6 @@ pnpm-debug.log*
 
 # jetbrains setting folder
 .idea/
+
+# local enquiry store (ENQUIRY_DATA_DIR for dev)
+.data/

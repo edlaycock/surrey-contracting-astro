@@ -246,6 +246,8 @@ process.env.SMTP2GO_API_KEY = 'dummy-smtp-key-for-tests';
 process.env.SMTP2GO_ENDPOINT = smtp.url;
 process.env.YTQ_ENDPOINT = ytq.url;
 process.env.YTQ_SECRET_KEY = DUMMY_KEY;
+// The enquiry store (src/lib/enquiryStore.ts) writes here instead of the container's /data volume.
+process.env.ENQUIRY_DATA_DIR = mkdtempSync(join(tmpdir(), 'enquiries-ytq-'));
 const { POST } = await import('../src/pages/api/contact.ts');
 
 function contactRequest(fields) {
@@ -290,7 +292,7 @@ await test('contact: email succeeds -> {ok:true}, one YTQ call, not delayed by Y
   await sleep(1700);
   loud();
   eq(res.status, 200, 'status');
-  eq(data, { ok: true }, 'body');
+  eq([data.ok, data.success, typeof data.id], [true, true, 'string'], 'body');
   assert(took < 1000, `visitor response took ${took}ms; YTQ must not delay it`);
   assert(arrived, 'YTQ request did not arrive');
   eq(ytq.requests.length, 1, 'one YTQ call');
@@ -313,7 +315,8 @@ await test('contact: email fails -> 502 unchanged, and the lead still goes to YT
   await sleep(200);
   loud();
   eq(res.status, 502, 'status');
-  eq(data, { ok: false, error: 'Could not send your enquiry. Please call us.' }, 'body');
+  eq([data.ok, data.success], [false, false], 'body');
+  assert(/01483 323568/.test(data.error) && /info@surreycontracting\.co\.uk/.test(data.error), 'error names the phone and email');
   assert(arrived, 'YTQ request did not arrive');
   eq(ytq.requests.length, 1, 'one YTQ call');
 });
