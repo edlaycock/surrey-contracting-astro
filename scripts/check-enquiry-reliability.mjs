@@ -56,6 +56,7 @@ const reply = (status, body) => (req, res) => { res.writeHead(status, { 'content
 
 const smtp = await startStub('/v3/email/send');
 const ytq = await startStub('/submitEnquiry');
+const hook = await startStub('/alert');
 const TOKEN = 'monitor-token-for-tests-only-0123456789';
 const DATA = mkdtempSync(join(tmpdir(), 'enquiries-'));
 Object.assign(process.env, {
@@ -64,10 +65,12 @@ Object.assign(process.env, {
   CONTACT_TO: 'client@example.com', MONITOR_TOKEN: TOKEN, MONITOR_EMAIL: 'monitor@example.com',
   ENQUIRY_DATA_DIR: DATA,
 });
-delete process.env.ALERT_WEBHOOK_URL;
+process.env.ALERT_WEBHOOK_URL = hook.url;
 
 const { POST } = await import('../src/pages/api/contact.ts');
 const { GET } = await import('../src/pages/api/enquiries/health.ts');
+const { POST: MAINT } = await import('../src/pages/api/enquiries/maintenance.ts');
+const { purgeTestLines } = await import('../src/lib/enquiryStore.ts');
 
 const visitor = { name: 'Jane Smith', email: 'jane@example.com', phone: '07700 900123', postcode: 'GU1 1AA', message: 'New slab', page: '/contact', _honeypot: '' };
 function req(fields = visitor, headers = {}) {
@@ -76,7 +79,9 @@ function req(fields = visitor, headers = {}) {
   return new Request('http://127.0.0.1/api/contact', { method: 'POST', body: fd, headers });
 }
 const lines = () => {
-  try { return readFileSync(join(DATA, 'enquiries.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+  let text = '';
+  try { text = readFileSync(join(DATA, 'enquiries.jsonl'), 'utf8'); } catch { return []; }
+  return text.trim().split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
 };
 const ofId = (id) => lines().filter((l) => l.id === id);
 const smtpOk = reply(200, { data: { succeeded: 1, failed: 0, email_id: 'smtp-abc' } });
@@ -168,20 +173,64 @@ await test('missing SMTP2GO_API_KEY: still stored, 503 with phone and email', as
   assert(/01483 323568/.test(data.error), 'phone');
 });
 
-await test('store failure (data dir unwritable), email ok: email still sent, visitor told to call (500)', async () => {
+await test('store failure (data dir unwritable), email accepted: 200, STORE_FAILED logged, alert sent', async () => {
   const blocker = join(DATA, 'not-a-dir');
   writeFileSync(blocker, 'x');
   process.env.ENQUIRY_DATA_DIR = join(blocker, 'sub');
-  smtp.reset(smtpOk);
+  smtp.reset(smtpOk); hook.reset(reply(200, {}));
   quiet();
   const res = await POST({ request: req() });
   const data = await res.json();
+  await sleep(200);
   loud();
   process.env.ENQUIRY_DATA_DIR = DATA;
-  eq(res.status, 500, 'status'); eq([data.ok, data.stored], [false, false], 'flags');
-  eq(smtp.requests.length, 1, 'email still attempted');
+  eq(res.status, 200, 'status'); eq([data.ok, data.success, data.stored], [true, true, false], 'flags');
+  eq(smtp.requests.length, 1, 'email sent');
   assert(JSON.parse(smtp.requests[0].body).text_body.includes('NOT stored'), 'email says it was not stored');
+  assert(logs.includes(`STORE_FAILED ${data.id}`), 'STORE_FAILED <id> logged');
+  const mine = hook.requests.filter((r) => JSON.parse(r.body).id === data.id);
+  eq(mine.length, 1, 'one alert for this enquiry');
+  eq(JSON.parse(mine[0].body).event, 'store_failed', 'alert event');
+  assert(!mine[0].body.includes('Jane'), 'alert carries no enquiry content');
+});
+
+await test('store failure and email failure: 502 with phone, alert sent', async () => {
+  const blocker = join(DATA, 'not-a-dir-2');
+  writeFileSync(blocker, 'x');
+  process.env.ENQUIRY_DATA_DIR = join(blocker, 'sub');
+  smtp.reset(reply(500, {})); hook.reset(reply(200, {}));
+  quiet();
+  const res = await POST({ request: req() });
+  const data = await res.json();
+  await sleep(200);
+  loud();
+  process.env.ENQUIRY_DATA_DIR = DATA;
+  eq(res.status, 502, 'status'); eq(data.ok, false, 'ok');
   assert(/01483 323568/.test(data.error), 'phone');
+  eq(hook.requests.map((r) => JSON.parse(r.body)).find((a) => a.id === data.id).event, 'email_failed', 'alert event');
+});
+
+await test('provider error alerts via ALERT_WEBHOOK_URL', async () => {
+  smtp.reset(reply(500, {})); hook.reset(reply(200, {}));
+  quiet();
+  const { id } = await (await POST({ request: req() })).json();
+  await sleep(200);
+  loud();
+  const mine = hook.requests.map((r) => JSON.parse(r.body)).filter((a) => a.id === id);
+  eq(mine.length, 1, 'one alert'); eq([mine[0].event, mine[0].stored], ['email_failed', true], 'alert body');
+});
+
+await test('honeypot: stored as spam, not emailed, not relayed, 200', async () => {
+  smtp.reset(smtpOk); ytq.reset(reply(200, {}));
+  quiet();
+  const res = await POST({ request: req({ ...visitor, _honeypot: 'http://spam.example', email: 'not-an-email' }) });
+  const data = await res.json();
+  await sleep(200);
+  loud();
+  eq(res.status, 200, 'status'); eq(data.ok, true, 'ok');
+  const l = ofId(data.id);
+  eq(l.length, 1, 'one line'); eq([l[0].is_spam, l[0].email_status], [true, 'skipped'], 'spam row');
+  eq(smtp.requests.length, 0, 'no email'); eq(ytq.requests.length, 0, 'no YTQ');
 });
 
 await test('test header: monitor recipient, [TEST] subject, no BCC, no YTQ, stored as is_test', async () => {
@@ -238,13 +287,53 @@ await test('health: a real enquiry id is not reported as a test', async () => {
   eq((await (await health(`?id=${realId}`)).json()).test.found, false, 'found');
 });
 
-await test('honeypot and validation: nothing stored', async () => {
+await test('validation failure: nothing stored', async () => {
   const before = lines().length;
   quiet();
-  await POST({ request: req({ ...visitor, _honeypot: 'spam' }) });
   await POST({ request: req({ ...visitor, email: 'bad' }) });
   loud();
   eq(lines().length, before, 'nothing stored');
+});
+
+await test('health: spamCount counts honeypot hits; spam is not a real enquiry', async () => {
+  const h = await (await health()).json();
+  eq(h.spamCount, 1, 'spamCount');
+  const real = lines().filter((l) => l.type === 'enquiry' && !l.is_test && !l.is_spam).length;
+  eq(h.realLast7d, real, 'realLast7d excludes spam and tests');
+});
+
+await test('maintenance: 401 without token; purges test lines older than 7 days, keeps real, spam and recent tests', async () => {
+  eq((await MAINT({ request: new Request('http://127.0.0.1/api/enquiries/maintenance', { method: 'POST' }) })).status, 401, 'no token');
+  const old = new Date(Date.now() - 8 * 864e5).toISOString();
+  const oldReal = new Date(Date.now() - 400 * 864e5).toISOString();
+  const extra = [
+    { type: 'enquiry', id: 'old-test', created_at: old, is_test: true, email_status: 'pending' },
+    { type: 'status', id: 'old-test', at: old, email_status: 'sent' },
+    { type: 'enquiry', id: 'old-real', created_at: oldReal, is_test: false, email_status: 'pending' },
+  ].map((o) => JSON.stringify(o)).join('\n') + '\nnot json\n';
+  writeFileSync(join(DATA, 'enquiries.jsonl'), readFileSync(join(DATA, 'enquiries.jsonl'), 'utf8') + extra);
+  const total = readFileSync(join(DATA, 'enquiries.jsonl'), 'utf8').trim().split('\n').length;
+  const res = await MAINT({ request: new Request('http://127.0.0.1/api/enquiries/maintenance', { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` } }) });
+  eq(await res.json(), { ok: true, testPurged: 1 }, 'body');
+  const after = readFileSync(join(DATA, 'enquiries.jsonl'), 'utf8').trim().split('\n');
+  eq(after.length, total - 2, 'two lines removed');
+  assert(!after.some((l) => l.includes('old-test')), 'old test lines gone');
+  assert(after.some((l) => l.includes('old-real')), 'old real line kept (retention TODO)');
+  assert(after.includes('not json'), 'unparseable line kept');
+  assert(ofId(testId).length >= 2, 'recent test kept');
+  eq(await purgeTestLines(), 0, 'second run removes nothing');
+});
+
+await test('purge and appends interleave without losing lines', async () => {
+  smtp.reset(smtpOk);
+  quiet();
+  const before = lines().length;
+  const results = await Promise.all([POST({ request: req() }), purgeTestLines(), POST({ request: req() }), purgeTestLines()]);
+  await sleep(300);
+  loud();
+  const ids = await Promise.all([results[0].json(), results[2].json()]);
+  for (const { id } of ids) eq(ofId(id).filter((l) => l.type === 'enquiry').length, 1, 'enquiry kept');
+  assert(lines().length >= before + 4, 'appends survived');
 });
 
 await test('no log line carries visitor details', () => {
@@ -253,6 +342,7 @@ await test('no log line carries visitor details', () => {
 
 await smtp.close();
 await ytq.close();
+await hook.close();
 rmSync(DATA, { recursive: true, force: true });
 console.log(`\n${passed} passed, ${failures.length} failed`);
 if (failures.length) {

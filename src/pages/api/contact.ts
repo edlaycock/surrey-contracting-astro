@@ -8,15 +8,18 @@ import { env, safeEqual } from '../../lib/monitor.ts';
 //
 // Enquiry reliability (Cumulus reference design, Dec 2026):
 //  1. Every valid enquiry is appended to the enquiry store (src/lib/enquiryStore.ts, Docker volume) BEFORE any email.
-//  2. The visitor gets {ok:true} only when the enquiry was stored AND SMTP2GO accepted the email (HTTP 2xx,
-//     data.succeeded >= 1, data.failed === 0). Anything else is a 5xx with the phone number and email address.
-//     A store failure still tries the email (so the office still hears about it), but the visitor is told to call.
+//  2. The visitor gets {ok:true} when SMTP2GO accepted the email (HTTP 2xx, data.succeeded >= 1, data.failed === 0):
+//     the enquiry has reached the client. If the store failed but the email was accepted, the answer is still 200,
+//     with an error log "STORE_FAILED <id>" and an ALERT_WEBHOOK_URL alert. If the email was not accepted the answer
+//     is a 5xx with the phone number and email address, whether or not the enquiry was stored.
 //  3. The YourTradeQuotes relay still runs for every real enquiry and is still not awaited: it never delays or
 //     decides the visitor's answer. Its outcome is recorded in the store when it finishes.
 //  4. "x-enquiry-test: <MONITOR_TOKEN>" switches to test mode: stored with is_test, emailed only to MONITOR_EMAIL with a
 //     "[TEST] " subject and no BCC, never relayed to YourTradeQuotes. A wrong token is refused (403), so a misconfigured
 //     monitor can never send a test to the client.
-//  5. Optional ALERT_WEBHOOK_URL: JSON POST (no enquiry content) when an enquiry could not be stored or emailed.
+//  5. ALERT_WEBHOOK_URL: JSON POST (no enquiry content) when an enquiry could not be stored or emailed.
+//  6. Honeypot hits are never silently discarded: stored with is_spam (email_status "skipped"), not emailed, not sent
+//     to YourTradeQuotes, answered 200. Counted as spamCount in the health endpoint.
 export const prerender = false;
 
 const PHONE = '01483 323568';
@@ -93,14 +96,29 @@ export const POST: APIRoute = async ({ request }) => {
     return json({ ok: false, error: 'Invalid form submission.' }, 400);
   }
 
-  const get = (k: string) => (form.get(k) ?? '').toString().trim();
-
-  // Honeypot: hidden "_honeypot" field is invisible to users; bots fill it.
-  if (get('_honeypot')) return json({ ok: true });
+  const get = (k: string) => (form.get(k) ?? '').toString().trim().slice(0, 5000);
 
   const name = get('name');
   const email = get('email');
   const phone = get('phone');
+  const company = get('company');
+  const svc = form.getAll('svc').map((s) => s.toString().slice(0, 200)).slice(0, 20);
+  const services = svc.join(', ');
+  const postcode = get('postcode');
+  const message = get('message');
+  const source = get('source');
+  const leadSource = get('leadSource');
+  const page = get('page') || (request.headers.get('referer') || '').slice(0, 2000);
+  const fields = { name, email, phone, company, postcode, services, source, message, page, lead_source: leadSource };
+
+  // Honeypot: hidden "_honeypot" field is invisible to users; bots fill it. Stored as spam, never emailed, never
+  // relayed, answered as if it worked. Checked before validation so every hit is kept.
+  if (get('_honeypot')) {
+    const spamId = globalThis.crypto.randomUUID();
+    await insertEnquiry({ id: spamId, created_at: new Date().toISOString(), is_test: isTest, is_spam: true, ...fields });
+    return json({ ok: true, success: true, id: spamId });
+  }
+
   if (!name || !email) {
     return json({ ok: false, error: 'Please provide your name and email.' }, 400);
   }
@@ -108,21 +126,9 @@ export const POST: APIRoute = async ({ request }) => {
     return json({ ok: false, error: 'Please provide a valid email address.' }, 400);
   }
 
-  const company = get('company');
-  const svc = form.getAll('svc').map((s) => s.toString());
-  const services = svc.join(', ');
-  const postcode = get('postcode');
-  const message = get('message');
-  const source = get('source');
-  const leadSource = get('leadSource');
-  const page = get('page') || request.headers.get('referer') || '';
-
   // 1. Store before anything is sent.
   const id = globalThis.crypto.randomUUID();
-  const stored = await insertEnquiry({
-    id, created_at: new Date().toISOString(), is_test: isTest,
-    name, email, phone, company, postcode, services, source, message, page, lead_source: leadSource,
-  });
+  const stored = await insertEnquiry({ id, created_at: new Date().toISOString(), is_test: isTest, ...fields });
 
   // 2. YourTradeQuotes (owner decision, Ed, 15 Oct 2026): every valid real enquiry goes to YTQ whatever happens
   // to the email. Not awaited: never delays or changes the visitor's answer. Outcome recorded when it finishes.
@@ -179,8 +185,10 @@ export const POST: APIRoute = async ({ request }) => {
     return json({ ok: false, success: false, id, stored, error: SEND_FAILED }, apiKey ? 502 : 503);
   }
   if (!stored) {
+    // The email reached the client, so the visitor is told it was sent; Ed is told the store is broken.
+    console.error(`STORE_FAILED ${id}`);
     void alert('store_failed', { id, test: isTest });
-    return json({ ok: false, success: false, id, stored, error: SEND_FAILED }, 500);
+    return json({ ok: true, success: true, id, stored: false });
   }
   return json({ ok: true, success: true, id });
 };

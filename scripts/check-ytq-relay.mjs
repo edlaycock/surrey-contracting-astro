@@ -330,7 +330,7 @@ await test('contact: honeypot -> {ok:true}, no email, no YTQ call', async () => 
   await sleep(300);
   loud();
   eq(res.status, 200, 'status');
-  eq(data, { ok: true }, 'body');
+  eq(data.ok, true, 'body');
   eq(smtp.requests.length, 0, 'no email');
   eq(ytq.requests.length, 0, 'no YTQ call');
 });

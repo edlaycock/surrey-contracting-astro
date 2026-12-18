@@ -97,8 +97,14 @@ jobs:
             # Must be unique per run, not per commit: Sanity webhook and manual runs
             # reuse the last commit SHA, so the SHA alone still hits the cache.
             export BUILD_ID="${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
+            # Enquiry reliability preflight: MONITOR_TOKEN, MONITOR_EMAIL and ALERT_WEBHOOK_URL must be in .env,
+            # unquoted. Runs BEFORE compose replaces the container, so a failure leaves the old one serving.
+            bash scripts/enquiry-gate.sh preflight
             docker compose up -d --build
             docker compose ps
+            # Post-deploy gate: a [TEST] enquiry through the real path on 127.0.0.1:4321 (token read from .env,
+            # never printed). Fails the job unless HTTP 200, ok:true and stored. The new container stays running.
+            GITHUB_RUN_ID="${{ github.run_id }}" bash scripts/enquiry-gate.sh check
             # Proves the installed key works; fails the step if not. No code: no-op.
             bash scripts/ytq-connect.sh ping
 

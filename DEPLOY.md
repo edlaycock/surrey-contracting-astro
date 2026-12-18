@@ -147,19 +147,33 @@ status only. Tests: `npm run test:ytq-relay` (local stubs only).
 
 Every valid enquiry is appended to `/data/enquiries.jsonl` inside the container **before** the email is sent
 (`src/lib/enquiryStore.ts`), then a status line records the SMTP2GO result (and later the YourTradeQuotes result).
-The visitor sees "sent" only when the enquiry was stored **and** SMTP2GO accepted it (`succeeded >= 1`, `failed === 0`);
-otherwise they are asked to call 01483 323568 or email info@surreycontracting.co.uk.
 
-- `/data` is the Docker named volume `surrey-contracting-enquiries` (docker-compose.yml). It is outside the deploy
-  folder, so the rsync `--delete` cannot touch it, and `docker compose up -d --build` keeps it. Never run
+- **What the visitor sees:** "sent" whenever SMTP2GO accepted the email (`succeeded >= 1`, `failed === 0`), because the
+  enquiry has reached the client. If the store failed at the same time, the app logs `STORE_FAILED <id>` and posts an
+  alert to `ALERT_WEBHOOK_URL`. If the email was not accepted, the visitor is asked to call 01483 323568 or email
+  info@surreycontracting.co.uk (the enquiry is still stored when the store works).
+- **Spam:** honeypot hits are stored with `is_spam: true`, never emailed or sent to YourTradeQuotes. Health reports
+  `spamCount` (last 7 days).
+- **Volume:** `/data` is the Docker named volume `surrey-contracting-enquiries` (docker-compose.yml). It is outside the
+  deploy folder, so the rsync `--delete` cannot touch it, and `docker compose up -d --build` keeps it. Never run
   `docker compose down -v`. Include `/var/lib/docker/volumes/surrey-contracting-enquiries` in VPS backups.
-- Read it: `docker compose exec surrey-contracting tail -n 20 /data/enquiries.jsonl`
-  (or `docker run --rm -v surrey-contracting-enquiries:/data busybox cat /data/enquiries.jsonl`).
-- Server `.env` needs `MONITOR_TOKEN` (random, 32+ bytes, also held by the monitor), `MONITOR_EMAIL` (test
-  enquiries go there, never to the client, never BCC, never to YourTradeQuotes) and optionally `ALERT_WEBHOOK_URL`.
-- Test mode: `POST /api/contact` with header `x-enquiry-test: <MONITOR_TOKEN>`. A wrong token gets 403 and sends nothing.
-- Health: `GET /api/enquiries/health?id=<test id>` with `Authorization: Bearer <MONITOR_TOKEN>`. No enquiry content.
-- Tests: `npm run test:enquiries` and `npm run test:ytq-relay`.
+- **Read it:** `docker compose exec surrey-contracting tail -n 20 /data/enquiries.jsonl`.
+- **Server `.env`** must contain, unquoted (`KEY=value`, no quotes, no spaces), exactly once each:
+  `MONITOR_TOKEN` (random, 32+ bytes, also held by the monitor), `MONITOR_EMAIL` (test enquiries go there, never to the
+  client, never BCC, never to YourTradeQuotes) and `ALERT_WEBHOOK_URL`. Docker Compose v2+ strips quotes from
+  `env_file` values but older tools and the deploy gate do not, so quotes are refused.
+- **Deploy preflight** (`scripts/enquiry-gate.sh preflight`, before `docker compose up`): fails the run if any of the
+  three is missing, empty, duplicated or quoted. The running container is left in place.
+- **Post-deploy gate** (`scripts/enquiry-gate.sh check`, after `docker compose up`): POSTs a `[TEST]` enquiry to
+  127.0.0.1:4321 with `x-enquiry-test` (token read from `.env`, passed to curl in a mode-600 temp file, never printed)
+  and fails the run unless HTTP 200, `ok:true` and stored. The new container stays running if it fails: investigate,
+  or roll back as below. Every deploy, including Sanity-publish rebuilds, sends one test email to `MONITOR_EMAIL`.
+- **Endpoints:** test mode `POST /api/contact` with `x-enquiry-test: <MONITOR_TOKEN>` (wrong token: 403, nothing sent);
+  `GET /api/enquiries/health?id=<test id>` and `POST /api/enquiries/maintenance` with
+  `Authorization: Bearer <MONITOR_TOKEN>`. Maintenance removes test enquiries older than 7 days.
+- **Retention TODO (Ed):** real and spam lines are kept indefinitely for now. Pick a period (design default 24 months),
+  then extend `purgeTestLines` and state it in the privacy policy.
+- **Tests:** `npm run test:enquiries`, `npm run test:enquiry-gate`, `npm run test:ytq-relay`.
 
 ## Connecting YourTradeQuotes
 
