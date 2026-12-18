@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Enquiry reliability deploy gate (Cumulus design, Dec 2026). Run on the VPS from $DEPLOY_PATH by deploy.yml.
 #
-#   bash scripts/enquiry-gate.sh preflight   BEFORE the container is replaced. Fails unless MONITOR_TOKEN, MONITOR_EMAIL
-#                                            and ALERT_WEBHOOK_URL are each set exactly once in .env, non-empty and
-#                                            unquoted. A failure stops the deploy, so the running container is kept.
+#   bash scripts/enquiry-gate.sh preflight   BEFORE the container is replaced. Fails unless MONITOR_TOKEN and
+#                                            MONITOR_EMAIL are each set exactly once in .env, non-empty and unquoted.
+#                                            ALERT_WEBHOOK_URL is optional: if present it is checked the same way,
+#                                            if absent a warning is printed. A failure stops the deploy, so the running
+#                                            container is kept.
 #   bash scripts/enquiry-gate.sh check       AFTER the container is up. POSTs a test enquiry to the app on 127.0.0.1:4321
 #                                            with "x-enquiry-test: $MONITOR_TOKEN" and fails unless the answer is HTTP 200
 #                                            with "ok":true and the enquiry was stored. Then purges old test lines.
@@ -22,7 +24,8 @@ set +x
 ENV_FILE="${ENV_FILE:-.env}"
 BASE="${GATE_URL:-http://127.0.0.1:4321}"
 WAIT="${GATE_WAIT:-90}"
-REQUIRED=(MONITOR_TOKEN MONITOR_EMAIL ALERT_WEBHOOK_URL)
+REQUIRED=(MONITOR_TOKEN MONITOR_EMAIL)
+OPTIONAL=(ALERT_WEBHOOK_URL)
 
 # Value of KEY from the env file, or empty. Never echoed by callers.
 value_of() {
@@ -31,14 +34,20 @@ value_of() {
 
 preflight() {
   [ -f "$ENV_FILE" ] || { echo "enquiry preflight: $ENV_FILE not found"; exit 1; }
-  local bad=0 n v
-  for k in "${REQUIRED[@]}"; do
+  local bad=0 n v k
+  for k in "${REQUIRED[@]}" "${OPTIONAL[@]}"; do
     n=$(grep -cE "^$k=" "$ENV_FILE" || true)
+    if [ "$n" -eq 0 ] && [[ " ${OPTIONAL[*]} " == *" $k "* ]]; then
+      echo "enquiry preflight: WARNING $k is not set; store and email failures will only be logged, not alerted"
+      continue
+    fi
     if [ "$n" -ne 1 ]; then
       echo "enquiry preflight: $k must be set exactly once in $ENV_FILE (found $n)"; bad=1; continue
     fi
     v=$(value_of "$k")
-    if [ -z "$v" ]; then
+    if [ -z "$v" ] && [[ " ${OPTIONAL[*]} " == *" $k "* ]]; then
+      echo "enquiry preflight: WARNING $k is empty; store and email failures will only be logged, not alerted"
+    elif [ -z "$v" ]; then
       echo "enquiry preflight: $k is empty"; bad=1
     elif [[ "$v" == \"* || "$v" == \'* || "$v" == *\" || "$v" == *\' ]]; then
       echo "enquiry preflight: $k is quoted; write it as $k=value with no quotes"; bad=1

@@ -97,8 +97,8 @@ jobs:
             # Must be unique per run, not per commit: Sanity webhook and manual runs
             # reuse the last commit SHA, so the SHA alone still hits the cache.
             export BUILD_ID="${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
-            # Enquiry reliability preflight: MONITOR_TOKEN, MONITOR_EMAIL and ALERT_WEBHOOK_URL must be in .env,
-            # unquoted. Runs BEFORE compose replaces the container, so a failure leaves the old one serving.
+            # Enquiry reliability preflight: MONITOR_TOKEN and MONITOR_EMAIL must be in .env, unquoted (ALERT_WEBHOOK_URL
+            # optional, same checks if present). Runs BEFORE compose replaces the container, so a failure leaves the old one serving.
             bash scripts/enquiry-gate.sh preflight
             docker compose up -d --build
             docker compose ps

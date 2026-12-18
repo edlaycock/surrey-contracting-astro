@@ -10,14 +10,14 @@ import { env, safeEqual } from '../../lib/monitor.ts';
 //  1. Every valid enquiry is appended to the enquiry store (src/lib/enquiryStore.ts, Docker volume) BEFORE any email.
 //  2. The visitor gets {ok:true} when SMTP2GO accepted the email (HTTP 2xx, data.succeeded >= 1, data.failed === 0):
 //     the enquiry has reached the client. If the store failed but the email was accepted, the answer is still 200,
-//     with an error log "STORE_FAILED <id>" and an ALERT_WEBHOOK_URL alert. If the email was not accepted the answer
+//     with an error log "STORE_FAILED <id>" and an ALERT_WEBHOOK_URL alert if set. If the email was not accepted the answer
 //     is a 5xx with the phone number and email address, whether or not the enquiry was stored.
 //  3. The YourTradeQuotes relay still runs for every real enquiry and is still not awaited: it never delays or
 //     decides the visitor's answer. Its outcome is recorded in the store when it finishes.
 //  4. "x-enquiry-test: <MONITOR_TOKEN>" switches to test mode: stored with is_test, emailed only to MONITOR_EMAIL with a
 //     "[TEST] " subject and no BCC, never relayed to YourTradeQuotes. A wrong token is refused (403), so a misconfigured
 //     monitor can never send a test to the client.
-//  5. ALERT_WEBHOOK_URL: JSON POST (no enquiry content) when an enquiry could not be stored or emailed.
+//  5. Optional ALERT_WEBHOOK_URL: JSON POST (no enquiry content) when an enquiry could not be stored or emailed.
 //  6. Honeypot hits are never silently discarded: stored with is_spam (email_status "skipped"), not emailed, not sent
 //     to YourTradeQuotes, answered 200. Counted as spamCount in the health endpoint.
 export const prerender = false;

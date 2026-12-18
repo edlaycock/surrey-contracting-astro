@@ -149,8 +149,8 @@ Every valid enquiry is appended to `/data/enquiries.jsonl` inside the container 
 (`src/lib/enquiryStore.ts`), then a status line records the SMTP2GO result (and later the YourTradeQuotes result).
 
 - **What the visitor sees:** "sent" whenever SMTP2GO accepted the email (`succeeded >= 1`, `failed === 0`), because the
-  enquiry has reached the client. If the store failed at the same time, the app logs `STORE_FAILED <id>` and posts an
-  alert to `ALERT_WEBHOOK_URL`. If the email was not accepted, the visitor is asked to call 01483 323568 or email
+  enquiry has reached the client. If the store failed at the same time, the app logs `STORE_FAILED <id>` and, when
+  `ALERT_WEBHOOK_URL` is set, posts an alert there. If the email was not accepted, the visitor is asked to call 01483 323568 or email
   info@surreycontracting.co.uk (the enquiry is still stored when the store works).
 - **Spam:** honeypot hits are stored with `is_spam: true`, never emailed or sent to YourTradeQuotes. Health reports
   `spamCount` (last 7 days).
@@ -159,11 +159,14 @@ Every valid enquiry is appended to `/data/enquiries.jsonl` inside the container 
   `docker compose down -v`. Include `/var/lib/docker/volumes/surrey-contracting-enquiries` in VPS backups.
 - **Read it:** `docker compose exec surrey-contracting tail -n 20 /data/enquiries.jsonl`.
 - **Server `.env`** must contain, unquoted (`KEY=value`, no quotes, no spaces), exactly once each:
-  `MONITOR_TOKEN` (random, 32+ bytes, also held by the monitor), `MONITOR_EMAIL` (test enquiries go there, never to the
-  client, never BCC, never to YourTradeQuotes) and `ALERT_WEBHOOK_URL`. Docker Compose v2+ strips quotes from
-  `env_file` values but older tools and the deploy gate do not, so quotes are refused.
-- **Deploy preflight** (`scripts/enquiry-gate.sh preflight`, before `docker compose up`): fails the run if any of the
-  three is missing, empty, duplicated or quoted. The running container is left in place.
+  `MONITOR_TOKEN` (random, 32+ bytes, also held by the monitor) and `MONITOR_EMAIL` (test enquiries go there, never to
+  the client, never BCC, never to YourTradeQuotes). `ALERT_WEBHOOK_URL` is optional (alert channel not chosen yet);
+  without it, store and email failures are only logged. Docker Compose v2+ strips quotes from `env_file` values but
+  older tools and the deploy gate do not, so quotes are refused.
+- **Deploy preflight** (`scripts/enquiry-gate.sh preflight`, before `docker compose up`): fails the run if
+  `MONITOR_TOKEN` or `MONITOR_EMAIL` is missing, empty, duplicated, quoted or contains spaces. `ALERT_WEBHOOK_URL`, if
+  present, gets the same checks; if absent or empty a warning is printed and the deploy continues. On failure the
+  running container is left in place.
 - **Post-deploy gate** (`scripts/enquiry-gate.sh check`, after `docker compose up`): POSTs a `[TEST]` enquiry to
   127.0.0.1:4321 with `x-enquiry-test` (token read from `.env`, passed to curl in a mode-600 temp file, never printed)
   and fails the run unless HTTP 200, `ok:true` and stored. The new container stays running if it fails: investigate,
